@@ -34,7 +34,9 @@ namespace MotionHighlighter
 
         // Current frame and background model
         private Mat? _currentFrameBgr;
+        private Mat? _lastProcessedFrameGray;
         private Mat? _prevFrameGray;
+        private Mat? _prevPrevFrameGray;
         private Mat? _bgFloatGray; // CV_32F 1-channel
         private readonly object _capLock = new();
         private readonly MotionBoxTracker _boxTracker = new();
@@ -571,8 +573,14 @@ namespace MotionHighlighter
             _currentFrameBgr?.Dispose();
             _currentFrameBgr = null;
 
+            _lastProcessedFrameGray?.Dispose();
+            _lastProcessedFrameGray = null;
+
             _prevFrameGray?.Dispose();
             _prevFrameGray = null;
+
+            _prevPrevFrameGray?.Dispose();
+            _prevPrevFrameGray = null;
 
             _bgFloatGray?.Dispose();
             _bgFloatGray = null;
@@ -959,7 +967,7 @@ namespace MotionHighlighter
         {
             if ((_cap != null || _isStreaming) && !_isPlaying && _currentFrameBgr != null)
             {
-                ProcessAndDisplayCurrentFrame();
+                ProcessAndDisplayCurrentFrame(updateState: false, shiftHistory: false);
             }
         }
 
@@ -979,6 +987,28 @@ namespace MotionHighlighter
                     return;
                 }
 
+                if (frameIndex > 1)
+                {
+                    _cap.Set(VideoCaptureProperties.PosFrames, frameIndex - 2);
+                    using Mat prevPrev = new Mat();
+                    if (_cap.Read(prevPrev) && !prevPrev.Empty())
+                    {
+                        _prevPrevFrameGray?.Dispose();
+                        _prevPrevFrameGray = new Mat();
+                        Cv2.CvtColor(prevPrev, _prevPrevFrameGray, ColorConversionCodes.BGR2GRAY);
+                    }
+                    else
+                    {
+                        _prevPrevFrameGray?.Dispose();
+                        _prevPrevFrameGray = null;
+                    }
+                }
+                else
+                {
+                    _prevPrevFrameGray?.Dispose();
+                    _prevPrevFrameGray = null;
+                }
+
                 if (frameIndex > 0)
                 {
                     _cap.Set(VideoCaptureProperties.PosFrames, frameIndex - 1);
@@ -995,6 +1025,9 @@ namespace MotionHighlighter
                     _prevFrameGray?.Dispose();
                     _prevFrameGray = null;
                 }
+
+                _lastProcessedFrameGray?.Dispose();
+                _lastProcessedFrameGray = null;
 
                 _cap.Set(VideoCaptureProperties.PosFrames, frameIndex);
                 _currentFrameIndex = frameIndex;
@@ -1022,7 +1055,7 @@ namespace MotionHighlighter
                 ResetBackgroundModelToFrame(_currentFrameBgr);
             }
 
-            ProcessAndDisplayCurrentFrame();
+            ProcessAndDisplayCurrentFrame(updateState: true, shiftHistory: false);
         }
 
         private void ResetBackgroundModelToFrame(Mat frameBgr)
@@ -1049,10 +1082,10 @@ namespace MotionHighlighter
             }
 
             ResetBackgroundModelToFrame(_currentFrameBgr);
-            ProcessAndDisplayCurrentFrame();
+            ProcessAndDisplayCurrentFrame(updateState: false, shiftHistory: false);
         }
 
-        private void ProcessAndDisplayCurrentFrame()
+        private void ProcessAndDisplayCurrentFrame(bool updateState = true, bool shiftHistory = true)
         {
             try
             {
@@ -1065,13 +1098,21 @@ namespace MotionHighlighter
                 using Mat frameGray = new();
                 Cv2.CvtColor(_currentFrameBgr, frameGray, ColorConversionCodes.BGR2GRAY);
 
+                if (updateState && shiftHistory)
+                {
+                    _prevPrevFrameGray?.Dispose();
+                    _prevPrevFrameGray = _prevFrameGray;
+                    _prevFrameGray = _lastProcessedFrameGray;
+                    _lastProcessedFrameGray = null;
+                }
+
                 // Initialize or update background
                 if (_bgFloatGray == null)
                 {
                     _bgFloatGray = new Mat();
                     frameGray.ConvertTo(_bgFloatGray, MatType.CV_32F);
                 }
-                else
+                else if (updateState)
                 {
                     double learnRate = (double)_nudLearnRate.Value / 100.0;
                     if (learnRate > 0)
@@ -1121,26 +1162,14 @@ namespace MotionHighlighter
                 Cv2.Threshold(blurred, binary, 127, 255, ThresholdTypes.Binary);
 
                 // Active motion mask to eliminate ghost trails from bounding boxes
-                using Mat boxBinary = new Mat();
-                if (_chkIgnoreTrails.Checked && _prevFrameGray != null && !_prevFrameGray.Empty())
-                {
-                    using Mat frameDiff = new Mat();
-                    Cv2.Absdiff(frameGray, _prevFrameGray, frameDiff);
-
-                    using Mat diffMask = new Mat();
-                    Cv2.Threshold(frameDiff, diffMask, Math.Max(5, thresh / 3), 255, ThresholdTypes.Binary);
-
-                    using Mat kernel = Cv2.GetStructuringElement(MorphShapes.Rect, new OpenCvSharp.Size(15, 15));
-                    using Mat dilatedDiff = new Mat();
-                    Cv2.Dilate(diffMask, dilatedDiff, kernel);
-                    Cv2.MorphologyEx(dilatedDiff, dilatedDiff, MorphTypes.Close, kernel);
-
-                    Cv2.BitwiseAnd(binary, dilatedDiff, boxBinary);
-                }
-                else
-                {
-                    binary.CopyTo(boxBinary);
-                }
+                using Mat boxBinary = ActiveMotionFilter.BuildActiveMotionMask(
+                    binary,
+                    frameGray,
+                    _prevFrameGray,
+                    _prevPrevFrameGray,
+                    bgGray,
+                    thresh,
+                    _chkIgnoreTrails.Checked);
 
                 // Find contours
                 Cv2.FindContours(boxBinary, out OpenCvSharp.Point[][] contours, out HierarchyIndex[] _, RetrievalModes.External, ContourApproximationModes.ApproxSimple);
@@ -1165,7 +1194,11 @@ namespace MotionHighlighter
 
                 // Update tracked bounding boxes for smooth persistence and fading
                 _boxTracker.Configure((int)_nudBoxHold.Value);
-                var trackedBoxes = _boxTracker.Update(motionRects);
+                List<(Rect Box, double Opacity)> trackedBoxes = updateState
+                    ? _boxTracker.Update(motionRects)
+                    : MotionBoxTracker.MergeOverlappingRects(motionRects, _boxTracker.MergePadding)
+                        .Select(r => (r, 1.0))
+                        .ToList();
 
                 // Draw on frame
                 if (_currentFrameBgr == null || _currentFrameBgr.IsDisposed || _currentFrameBgr.Empty())
@@ -1213,8 +1246,11 @@ namespace MotionHighlighter
                 _picture.Image = bmp;
                 oldImage?.Dispose();
 
-                _prevFrameGray?.Dispose();
-                _prevFrameGray = frameGray.Clone();
+                if (updateState)
+                {
+                    _lastProcessedFrameGray?.Dispose();
+                    _lastProcessedFrameGray = frameGray.Clone();
+                }
 
                 UpdateMetricsDisplay(trackedBoxes.Count);
             }
@@ -1367,6 +1403,7 @@ namespace MotionHighlighter
 
                     Mat? bgModel = null;
                     Mat? prevFrameGray = null;
+                    Mat? prevPrevFrameGray = null;
                     MotionBoxTracker exportTracker = new();
                     exportTracker.Configure(boxHold);
                     try
@@ -1421,26 +1458,14 @@ namespace MotionHighlighter
                             using Mat binary = new Mat();
                             Cv2.Threshold(blurred, binary, 127, 255, ThresholdTypes.Binary);
 
-                            using Mat boxBinary = new Mat();
-                            if (filterTrails && prevFrameGray != null && !prevFrameGray.Empty())
-                            {
-                                using Mat frameDiff = new Mat();
-                                Cv2.Absdiff(frameGray, prevFrameGray, frameDiff);
-
-                                using Mat diffMask = new Mat();
-                                Cv2.Threshold(frameDiff, diffMask, Math.Max(5, thresh / 3), 255, ThresholdTypes.Binary);
-
-                                using Mat kernel = Cv2.GetStructuringElement(MorphShapes.Rect, new OpenCvSharp.Size(15, 15));
-                                using Mat dilatedDiff = new Mat();
-                                Cv2.Dilate(diffMask, dilatedDiff, kernel);
-                                Cv2.MorphologyEx(dilatedDiff, dilatedDiff, MorphTypes.Close, kernel);
-
-                                Cv2.BitwiseAnd(binary, dilatedDiff, boxBinary);
-                            }
-                            else
-                            {
-                                binary.CopyTo(boxBinary);
-                            }
+                            using Mat boxBinary = ActiveMotionFilter.BuildActiveMotionMask(
+                                binary,
+                                frameGray,
+                                prevFrameGray,
+                                prevPrevFrameGray,
+                                bgGray,
+                                thresh,
+                                filterTrails);
 
                             Cv2.FindContours(boxBinary, out OpenCvSharp.Point[][] contours, out HierarchyIndex[] _, RetrievalModes.External, ContourApproximationModes.ApproxSimple);
 
@@ -1493,7 +1518,8 @@ namespace MotionHighlighter
 
                             writer.Write(outputFrame);
 
-                            prevFrameGray?.Dispose();
+                            prevPrevFrameGray?.Dispose();
+                            prevPrevFrameGray = prevFrameGray;
                             prevFrameGray = frameGray.Clone();
 
                             if (i % 15 == 0 || i == totalFrames - 1)
@@ -1512,6 +1538,7 @@ namespace MotionHighlighter
                     }
                     finally
                     {
+                        prevPrevFrameGray?.Dispose();
                         prevFrameGray?.Dispose();
                         bgModel?.Dispose();
                     }

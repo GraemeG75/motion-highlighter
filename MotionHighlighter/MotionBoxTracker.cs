@@ -79,8 +79,11 @@ namespace MotionHighlighter
 
                     if (bestMatch != null)
                     {
-                        // Smooth position to eliminate high-frequency jitter (70% new, 30% old)
-                        bestMatch.Box = SmoothRect(bestMatch.Box, detected, 0.70);
+                        // Smooth small jitter (0.70) for nearly stationary objects, but snap
+                        // quickly (0.90) when an object is moving fast so the box does not lag
+                        // behind onto the red trail.
+                        double smoothWeight = bestScore >= 0.50 ? 0.70 : 0.90;
+                        bestMatch.Box = SmoothRect(bestMatch.Box, detected, smoothWeight);
                         bestMatch.Opacity = 1.0;
                         bestMatch.FramesSinceDetected = 0;
                         bestMatch.TotalFramesTracked++;
@@ -95,13 +98,15 @@ namespace MotionHighlighter
                 {
                     if (!matchedDetected.Contains(detected))
                     {
-                        _trackedBoxes.Add(new TrackedMotionBox
+                        var newBox = new TrackedMotionBox
                         {
                             Box = detected,
                             Opacity = 1.0,
                             FramesSinceDetected = 0,
                             TotalFramesTracked = 1
-                        });
+                        };
+                        _trackedBoxes.Add(newBox);
+                        matchedTracked.Add(newBox);
                     }
                 }
 
@@ -134,7 +139,10 @@ namespace MotionHighlighter
 
         private void MergeTrackedBoxes()
         {
-            if (_trackedBoxes.Count <= 1) return;
+            if (_trackedBoxes.Count <= 1)
+            {
+                return;
+            }
 
             bool mergedAny;
             do
@@ -148,18 +156,36 @@ namespace MotionHighlighter
                         {
                             var boxA = _trackedBoxes[i];
                             var boxB = _trackedBoxes[j];
+                            bool aIsActive = boxA.FramesSinceDetected == 0;
+                            bool bIsActive = boxB.FramesSinceDetected == 0;
 
-                            boxA.Box = Union(boxA.Box, boxB.Box);
-                            boxA.Opacity = Math.Max(boxA.Opacity, boxB.Opacity);
-                            boxA.FramesSinceDetected = Math.Min(boxA.FramesSinceDetected, boxB.FramesSinceDetected);
-                            boxA.TotalFramesTracked = Math.Max(boxA.TotalFramesTracked, boxB.TotalFramesTracked);
+                            if (aIsActive && !bIsActive)
+                            {
+                                // Active detection supersedes an overlapping stale/fading trail box
+                                // without expanding the active box backward onto the red trail.
+                                _trackedBoxes.RemoveAt(j);
+                            }
+                            else if (!aIsActive && bIsActive)
+                            {
+                                _trackedBoxes.RemoveAt(i);
+                            }
+                            else
+                            {
+                                boxA.Box = Union(boxA.Box, boxB.Box);
+                                boxA.Opacity = Math.Max(boxA.Opacity, boxB.Opacity);
+                                boxA.FramesSinceDetected = Math.Min(boxA.FramesSinceDetected, boxB.FramesSinceDetected);
+                                boxA.TotalFramesTracked = Math.Max(boxA.TotalFramesTracked, boxB.TotalFramesTracked);
+                                _trackedBoxes.RemoveAt(j);
+                            }
 
-                            _trackedBoxes.RemoveAt(j);
                             mergedAny = true;
                             break;
                         }
                     }
-                    if (mergedAny) break;
+                    if (mergedAny)
+                    {
+                        break;
+                    }
                 }
             } while (mergedAny);
         }
@@ -265,6 +291,19 @@ namespace MotionHighlighter
             if (distSq < (maxDim * maxDim) && iou > 0.10)
             {
                 iou += 0.20;
+            }
+            else if (areaA > 0 && areaB > 0 && maxDim > 0)
+            {
+                // Allow fast-moving objects of similar size to stay matched to their existing box
+                // instead of spawning a new box and leaving a stale green box on the red trail.
+                double maxProximity = maxDim * 1.5;
+                double dist = Math.Sqrt(distSq);
+                double areaRatio = (double)Math.Min(areaA, areaB) / Math.Max(areaA, areaB);
+                if (dist < maxProximity && areaRatio >= 0.33)
+                {
+                    double proximityScore = 0.20 + 0.15 * (1.0 - (dist / maxProximity));
+                    iou = Math.Max(iou, proximityScore);
+                }
             }
 
             return Math.Min(1.0, iou);

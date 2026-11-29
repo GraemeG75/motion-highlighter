@@ -167,5 +167,47 @@ namespace MotionHighlighter.Tests
 
             Assert.AreEqual(3, merged.Count, "Disjoint boxes separated by more than padding should not merge.");
         }
+
+        [TestMethod]
+        public void MotionBoxTracker_MovingObject_DoesNotStretchGreenBoxAcrossRedTrail()
+        {
+            var tracker = new MotionBoxTracker();
+            tracker.Configure(20);
+
+            // Simulate a 40x40 object moving steadily 35px to the right each frame
+            List<(Rect Box, double Opacity)> latest = new();
+            for (int step = 0; step < 6; step++)
+            {
+                Rect currentPos = new Rect(20 + step * 35, 100, 40, 40);
+                latest = tracker.Update(new[] { currentPos });
+            }
+
+            Assert.AreEqual(1, latest.Count, "Single moving object should track as one box without leaving stale trail boxes.");
+            Assert.IsTrue(latest[0].Box.Width <= 50, $"Green box width ({latest[0].Box.Width}) should stay near object width (40) instead of stretching across the trail.");
+            Assert.IsTrue(latest[0].Box.X >= 160, $"Green box X ({latest[0].Box.X}) should follow the object's current position.");
+        }
+
+        [TestMethod]
+        public void MotionBoxTracker_ActiveBoxOverlappingStaleFadingBox_DoesNotExpandBackwardOntoTrail()
+        {
+            var tracker = new MotionBoxTracker();
+            tracker.Configure(20);
+
+            // Frame 1: detection at X=100..150
+            tracker.Update(new[] { new Rect(100, 100, 50, 50) });
+
+            // Frames 2-4: no detections -> box at 100..150 becomes stale (FramesSinceDetected > 0)
+            tracker.Update(Array.Empty<Rect>());
+            tracker.Update(Array.Empty<Rect>());
+            tracker.Update(Array.Empty<Rect>());
+
+            // Frame 5: a new, much larger active detection appears overlapping the right edge (145..265)
+            // so it does not match the old box by IoU/size, yet touches it.
+            var result = tracker.Update(new[] { new Rect(145, 100, 120, 120) });
+
+            Assert.AreEqual(1, result.Count, "Active box should supersede overlapping stale box.");
+            Assert.AreEqual(145, result[0].Box.X, "Active box must not expand backward onto the stale box's trail coordinates.");
+            Assert.AreEqual(120, result[0].Box.Width);
+        }
     }
 }
